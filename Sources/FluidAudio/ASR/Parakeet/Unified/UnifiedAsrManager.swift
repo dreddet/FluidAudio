@@ -171,7 +171,43 @@ public actor UnifiedAsrManager {
     /// 15 s windows.
     public func transcribe(_ samples: [Float]) async throws -> String {
         guard let tokenizer = tokenizer else { throw ASRError.notInitialized }
+        let merged = try await mergedTokenWindows(samples, tokenizer: tokenizer)
+        return tokenizer.decode(ids: merged.map(\.token))
+    }
 
+    /// Like `transcribe(_:)`, but also returns per-token timings (start/end seconds + confidence)
+    /// for the same merged token stream — so callers can build sentence segments, align diarization,
+    /// and seek playback without a separate forced-alignment pass. Frame→seconds uses the same
+    /// `frameSamples / sampleRate` (80 ms) constant as the TDT path. RNNT tokens carry no intrinsic
+    /// duration; each token's `endTime` is its start + one frame (NOT back-filled to the next
+    /// token's start — that would erase the silence gaps a downstream sentence segmenter relies on
+    /// to detect pauses, collapsing everything across a quiet stretch into one giant segment).
+    public func transcribeWithTokenTimings(_ samples: [Float]) async throws
+        -> (text: String, tokenTimings: [TokenTiming])
+    {
+        guard let tokenizer = tokenizer else { throw ASRError.notInitialized }
+        let merged = try await mergedTokenWindows(samples, tokenizer: tokenizer)
+        let text = tokenizer.decode(ids: merged.map(\.token))
+        let secondsPerFrame = Double(config.frameSamples) / Double(config.sampleRate)
+        var timings: [TokenTiming] = []
+        timings.reserveCapacity(merged.count)
+        for w in merged {
+            guard let piece = tokenizer.piece(forId: w.token) else { continue }
+            let start = Double(w.timestamp) * secondsPerFrame
+            timings.append(
+                TokenTiming(
+                    token: piece, tokenId: w.token,
+                    startTime: start, endTime: start + secondsPerFrame,
+                    confidence: w.confidence))
+        }
+        return (text, timings)
+    }
+
+    /// Full overlapping-window decode → merged, seam-deduped token stream. Shared by the text-only
+    /// and timed transcribe paths so both see identical tokens.
+    private func mergedTokenWindows(_ samples: [Float], tokenizer: Tokenizer) async throws
+        -> [ChunkProcessor.TokenWindow]
+    {
         var merged: [ChunkProcessor.TokenWindow] = []
         // Reuse the TDT overlap merger to dedupe adjacent windows.
         let merger = ChunkProcessor(audioSamples: samples)
@@ -199,8 +235,7 @@ public actor UnifiedAsrManager {
         }
 
         merged.sort { $0.timestamp < $1.timestamp }
-        merged = merger.collapseSeamWordDuplicates(merged, vocabulary: tokenizer.vocabulary)
-        return tokenizer.decode(ids: merged.map(\.token))
+        return merger.collapseSeamWordDuplicates(merged, vocabulary: tokenizer.vocabulary)
     }
 
     /// Transcribe an audio buffer (any format; resampled to 16 kHz mono).
